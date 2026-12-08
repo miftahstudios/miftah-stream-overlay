@@ -394,7 +394,7 @@ function onPError(e){
   // of waiting for the stall watchdog below.
   if ((e.data===101||e.data===150||e.data===152) && player){
     ctlStatus.textContent = 'Skipped a video that can\u2019t be embedded…';
-    try{ playAt(curIdx + 1); }catch(_){}
+    if (!wdNoteSkip()){ try{ playAt(curIdx + 1); }catch(_){} }
   }
 }
 
@@ -406,28 +406,89 @@ function onPError(e){
    through the same way. If the player makes no progress for STALL_LIMIT_MS
    after playback has started, advance to the next track. Disabled in
    reporter mode (?reporter=1) so the !song feed tab is never desynced, and
-   inert until the first PLAYING state (pressing Play arms it). PAUSED and
-   ENDED reset the timer — the watchdog never fights a manual pause or the
-   normal end-of-video advance. The queued-awrad logic is untouched: an
+   inert until the first PLAYING state (pressing Play arms it). ENDED resets
+   the timer — the normal end-of-video advance is untouched.
+   PAUSED is self-healed, not fought: a 24/7 stream is never paused on
+   purpose, so a player sitting paused for PAUSE_LIMIT_MS is resumed in
+   place; if it still will not play after a second window, the watchdog
+   advances to the next track. The queued-awrad logic is untouched: an
    advance here just moves curIdx, and any pending awrad still plays next. */
 const STALL_POLL_MS = 10000;
 const STALL_LIMIT_MS = 90000;
+const PAUSE_LIMIT_MS = 60000;  // resume a paused player after 60s; skip to next after a second 60s window
 let wdHasPlayed = false;   // set on first PLAYING (stream actually started)
 let wdLastT = null;        // last observed currentTime; null = no baseline yet
 let wdStuckSince = null;   // when the current no-progress stretch started; null = not started
+let wdPausedSince = null;  // when the current PAUSED stretch started; null = not paused
+let wdResumeTriedAt = null;// when playVideo() was last tried for a pause; null = not tried yet
+
+/* ---------- Skip-streak circuit breaker (2026-12-08, Hannah's request) ----------
+   If SKIP_STREAK_LIMIT videos in a row have to be skipped (embed errors,
+   stalls, unresumable pauses), the playlist block ahead is probably broken
+   wholesale — or the player itself is wedged — and one-by-one skipping just
+   shows viewers an endless black screen. So the breaker trips instead of
+   the normal +1 advance: reload the page (a fresh page starts over at
+   track 1 with a clean player). A sessionStorage timestamp guards against
+   a reload loop: if the page already reloaded within RELOAD_GUARD_MS and
+   videos are STILL failing in a streak, leap 50 tracks ahead to jump past
+   the broken block instead. Any real playback progress (PLAYING with the
+   clock advancing) resets the streak — isolated bad videos never trip it.
+   wdNoteSkip() returns true when the breaker handled this skip, so the
+   caller must NOT also do its normal advance. Reporter mode never calls
+   it (the error/stall/pause paths above are all inert there). */
+const SKIP_STREAK_LIMIT = 10;
+const RELOAD_GUARD_MS = 15 * 60 * 1000;
+let wdSkipStreak = 0;
+function wdNoteSkip(){
+  wdSkipStreak++;
+  if (wdSkipStreak < SKIP_STREAK_LIMIT) return false;
+  wdSkipStreak = 0;
+  let lastReload = 0;
+  try{ lastReload = +(sessionStorage.getItem('wdReloadAt') || 0); }catch(_){}
+  const now = Date.now();
+  if (now - lastReload >= RELOAD_GUARD_MS){
+    try{ sessionStorage.setItem('wdReloadAt', '' + now); }catch(_){}
+    try{ ctlStatus.textContent = 'Watchdog: ' + SKIP_STREAK_LIMIT + ' videos in a row would not play — reloading the page…'; }catch(_){}
+    setTimeout(()=>{ try{ location.reload(); }catch(_){} }, 500);
+  } else {
+    try{ playAt(curIdx + 50); }catch(_){}
+    try{ ctlStatus.textContent = 'Watchdog: ' + SKIP_STREAK_LIMIT + ' videos in a row would not play — jumped ahead to track #' + (curIdx+1); }catch(_){}
+  }
+  return true;
+}
 setInterval(()=>{
   try{
     if (IS_REPORTER || !player || !wdHasPlayed || !TRACKS.length) return;
     const st = player.getPlayerState ? player.getPlayerState() : -1;
     const now = Date.now();
-    if (st === YT.PlayerState.PAUSED || st === YT.PlayerState.ENDED){
-      wdStuckSince = null; wdLastT = null; return; // never fight a manual pause / normal advance
+    if (st === YT.PlayerState.ENDED){
+      wdStuckSince = null; wdLastT = null; wdPausedSince = null; wdResumeTriedAt = null; return; // normal advance
+    }
+    if (st === YT.PlayerState.PAUSED){
+      wdStuckSince = null; wdLastT = null;
+      // Pause watchdog (2026-12-01: the player sat paused ~80 min while the
+      // stream stayed silent). A 24/7 stream is never paused on purpose:
+      // resume the same track after PAUSE_LIMIT_MS; if it still will not
+      // play after a second window, skip to the next track.
+      if (wdPausedSince === null){ wdPausedSince = now; return; }
+      if (now - wdPausedSince >= PAUSE_LIMIT_MS){
+        if (wdResumeTriedAt === null){
+          wdResumeTriedAt = now;
+          try{ player.playVideo(); }catch(_){}
+          try{ ctlStatus.textContent = 'Watchdog: player paused — resuming…'; }catch(_){}
+        } else if (now - wdResumeTriedAt >= PAUSE_LIMIT_MS){
+          wdPausedSince = null; wdResumeTriedAt = null;
+          if (!wdNoteSkip()){ try{ playAt(curIdx + 1); }catch(_){} }
+          try{ ctlStatus.textContent = 'Watchdog: paused video would not resume — advanced to track #' + (curIdx+1); }catch(_){}
+        }
+      }
+      return;
     }
     if (st === YT.PlayerState.PLAYING){
       const t = player.getCurrentTime ? player.getCurrentTime() : -1;
       if (t >= 0){
         // First reading starts the clock; afterwards the clock must move.
-        if (wdLastT === null || Math.abs(t - wdLastT) > 0.5){ wdLastT = t; wdStuckSince = now; return; }
+        if (wdLastT === null || Math.abs(t - wdLastT) > 0.5){ wdLastT = t; wdStuckSince = now; wdSkipStreak = 0; return; }
       }
     }
     // BUFFERING / UNSTARTED / CUED, or PLAYING with frozen/unreadable time:
@@ -435,8 +496,10 @@ setInterval(()=>{
     if (wdStuckSince === null){ wdStuckSince = now; return; }
     if (now - wdStuckSince >= STALL_LIMIT_MS){
       wdStuckSince = null; wdLastT = null;
-      try{ playAt(curIdx + 1); }catch(_){}
-      try{ ctlStatus.textContent = 'Watchdog: video stalled — advanced to track #' + (curIdx+1); }catch(_){}
+      if (!wdNoteSkip()){
+        try{ playAt(curIdx + 1); }catch(_){}
+        try{ ctlStatus.textContent = 'Watchdog: video stalled — advanced to track #' + (curIdx+1); }catch(_){}
+      }
     }
   }catch(_){}
 }, STALL_POLL_MS);
